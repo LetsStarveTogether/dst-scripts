@@ -22,6 +22,9 @@ jobs:
     permissions:
       contents: read
     outputs:
+      latest: ${{ steps.detect.outputs.latest }}
+      beta: ${{ steps.detect.outputs.beta }}
+      target: ${{ steps.detect.outputs.target }}
       versions: ${{ steps.detect.outputs.versions }}
     steps:
       - name: Detect versions
@@ -31,13 +34,21 @@ jobs:
           script: |
             const fs = require('node:fs/promises');
 
-            const { data: commit } = await github.rest.repos.getCommit({
+            // Read the live branch so queued runs see earlier updates, including empty commits.
+            const pages = github.paginate.iterator(github.rest.repos.listCommits, {
               ...context.repo,
-              ref: context.sha,
+              sha: process.env.GITHUB_REF_NAME,
             });
-            const currentVersion = Number(commit.commit.message);
+            let currentVersion;
+            for await (const { data } of pages) {
+              const build = data.find(({ commit }) => /^\d+$/.test(commit.message.trim()));
+              if (build) {
+                currentVersion = Number(build.commit.message);
+                break;
+              }
+            }
             if (!Number.isSafeInteger(currentVersion)) {
-              throw new Error(`Invalid version commit: ${commit.commit.message}`);
+              throw new Error('No valid numeric build commit found');
             }
 
             const response = await fetch(process.env.BUILDS_URL);
@@ -52,11 +63,15 @@ jobs:
                 .map(Number)
                 .filter(Number.isSafeInteger),
             );
-            const versions = [...new Set(['release', 'updatebeta'].map(latestVersion))]
-              .filter((value) => Number.isSafeInteger(value) && value > currentVersion)
-              .sort((left, right) => left - right);
+            const available = { latest: latestVersion('release'), beta: latestVersion('updatebeta') };
+            const targets = Object.keys(available).filter(target => available[target] > currentVersion);
+            const versions = [...new Set(targets.map(target => available[target]))].sort((a, b) => a - b);
 
-            core.setOutput('versions', JSON.stringify(versions));
+            for (const target of targets) {
+              core.setOutput(target, available[target]);
+            }
+            core.setOutput('target', targets.length === 2 ? 'both' : targets[0] ?? '');
+            core.setOutput('versions', versions.join(' '));
             await fs.appendFile(
               process.env.GITHUB_STEP_SUMMARY,
               versions.length ? `Need Update ${currentVersion} -> ${versions.join(', ')}\n` : `Skip Update ${currentVersion}\n`,
@@ -65,17 +80,15 @@ jobs:
   collect:
     name: Collect scripts
     needs: detect
-    if: needs.detect.outputs.versions != '[]'
+    if: needs.detect.outputs.versions != ''
     runs-on: ubuntu-latest
     timeout-minutes: 150
-    outputs:
-      updates: ${{ steps.scripts.outputs.updates }}
-      versions: ${{ steps.scripts.outputs.versions }}
     steps:
       - name: Set up SteamCMD
         uses: buildalon/setup-steamcmd@v1
 
       - name: Download public scripts
+        if: needs.detect.outputs.latest != ''
         uses: nick-fields/retry@v4
         with:
           max_attempts: 10 # Initial attempt plus nine retries.
@@ -91,6 +104,7 @@ jobs:
               +app_update 343050 validate +quit || exit "$?"
 
       - name: Download beta scripts
+        if: needs.detect.outputs.beta != ''
         uses: nick-fields/retry@v4
         with:
           max_attempts: 10 # Initial attempt plus nine retries.
@@ -105,58 +119,36 @@ jobs:
               +force_install_dir "${install_dir}" +login anonymous \
               +app_update 343050 -beta updatebeta validate +quit || exit "$?"
 
-      - name: Collect matching scripts
-        id: scripts
+      - name: Verify Steam builds and collect scripts
         env:
-          CANDIDATE_VERSIONS: ${{ join(fromJSON(needs.detect.outputs.versions), ' ') }}
+          LATEST: ${{ needs.detect.outputs.latest }}
+          BETA: ${{ needs.detect.outputs.beta }}
         shell: bash
         run: |
           set -euo pipefail
-
           artifacts_dir="${RUNNER_TEMP}/dst-scripts-artifacts"
-          install_root="${RUNNER_TEMP}/dst-steam-install"
-          collected_updates=()
-
           mkdir -p -- "${artifacts_dir}"
 
           collect_branch() {
-            local branch="$1"
-            local build_target="$2"
-            local install_dir="${install_root}/${branch}"
-            local version_file="${install_dir}/version.txt"
-            local scripts_zip="${install_dir}/data/databundles/scripts.zip"
+            local branch="$1" expected="$2"
+            [[ -n "$expected" ]] || return 0
+            local install_dir="${RUNNER_TEMP}/dst-steam-install/${branch}"
             local version
-            local destination
-            version="$(tr -cd '0-9' < "${version_file}")"
-            [[ -n "${version}" ]] || { echo "No numeric version was found for ${branch}" >&2; exit 1; }
-
-            if [[ " ${CANDIDATE_VERSIONS} " != *" ${version} "* ]]; then
-              echo "${branch} resolved to ${version}, which is not a candidate"
-              return
+            version="$(tr -d '\r' < "${install_dir}/version.txt")"
+            if [[ "$version" != "$expected" ]]; then
+              echo "Expected ${branch} ${expected}, installed ${version}" >&2
+              exit 1
             fi
 
-            destination="${artifacts_dir}/scripts-${version}.zip"
-            [[ -e "${destination}" ]] || cp -- "${scripts_zip}" "${destination}"
-            collected_updates+=("${build_target}:${version}")
+            local archive="${install_dir}/data/databundles/scripts.zip"
+            local destination="${artifacts_dir}/scripts-${version}.zip"
+            [[ -e "$destination" ]] || cp -- "$archive" "$destination"
           }
 
-          collect_branch public latest
-          collect_branch updatebeta beta
-
-          if [[ "${#collected_updates[@]}" -eq 0 ]]; then
-            echo 'Skip Collect: no matching scripts' >> "${GITHUB_STEP_SUMMARY}"
-            exit 0
-          fi
-
-          versions_text="$(printf '%s\n' "${collected_updates[@]#*:}" | sort -nu | paste -sd ' ' -)"
-          updates_text="$(printf '%s\n' "${collected_updates[@]}" | sort -u -t: -k2,2n -k1,1 | paste -sd ' ' -)"
-
-          echo "updates=${updates_text}" >> "${GITHUB_OUTPUT}"
-          echo "versions=${versions_text}" >> "${GITHUB_OUTPUT}"
-          echo "Collected Scripts ${updates_text}" >> "${GITHUB_STEP_SUMMARY}"
+          collect_branch public "$LATEST"
+          collect_branch updatebeta "$BETA"
 
       - name: Upload scripts
-        if: steps.scripts.outputs.versions != ''
         uses: actions/upload-artifact@v7
         with:
           name: dst-scripts-zips
@@ -165,8 +157,7 @@ jobs:
 
   commit:
     name: Commit scripts
-    needs: collect
-    if: needs.collect.outputs.versions != ''
+    needs: [detect, collect]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -183,16 +174,14 @@ jobs:
           path: ${{ runner.temp }}/dst-scripts-zips
 
       - name: Commit scripts
-        id: commit
         env:
-          VERSIONS: ${{ needs.collect.outputs.versions }}
+          VERSIONS: ${{ needs.detect.outputs.versions }}
         run: |
           set -euo pipefail
 
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git config user.name 'github-actions[bot]'
 
-          committed_versions=()
           extract_dir="${RUNNER_TEMP}/extracted-scripts"
           read -r -a versions <<< "${VERSIONS}"
           for version in "${versions[@]}"; do
@@ -200,61 +189,32 @@ jobs:
 
             rm -rf -- "${extract_dir}"
             unzip -q "${zip_file}" -d "${extract_dir}"
-
-            rsync -a --delete --exclude='/.git/' --exclude='/.github/' "${extract_dir}/scripts/" "${GITHUB_WORKSPACE}/"
-
-            git add -A
-            if git diff --cached --quiet; then
-              echo "No changes for ${version}"
-              continue
+            if [[ ! -s "${extract_dir}/scripts/main.lua" ]]; then
+              echo "Missing or empty scripts/main.lua for ${version}" >&2
+              exit 1
             fi
 
-            git commit --author='WH-2099 <wh2099@pm.me>' -m "${version}"
-            committed_versions+=("${version}")
+            rsync -a --checksum --delete --exclude='/.git/' --exclude='/.github/' \
+              "${extract_dir}/scripts/" "${GITHUB_WORKSPACE}/"
+
+            git add -A
+            # A game build can change without modifying any Lua files.
+            git commit --allow-empty --author='WH-2099 <wh2099@pm.me>' -m "${version}"
           done
 
-          if [[ "${#committed_versions[@]}" -eq 0 ]]; then
-            echo "Skip Commit ${VERSIONS}: no changes" >> "${GITHUB_STEP_SUMMARY}"
-            exit 0
-          fi
-
-          echo "Commit Scripts ${committed_versions[*]}" >> "${GITHUB_STEP_SUMMARY}"
           git push origin "HEAD:${GITHUB_REF_NAME}"
-          echo "versions=${committed_versions[*]}" >> "${GITHUB_OUTPUT}"
+          echo "Committed builds ${VERSIONS}" >> "${GITHUB_STEP_SUMMARY}"
 
-      - name: Trigger image builds
-        if: steps.commit.outputs.versions != ''
-        uses: actions/github-script@v9
+  notify:
+    name: Trigger image builds
+    needs: [detect, commit]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dispatch build
         env:
-          COMMITTED_VERSIONS: ${{ steps.commit.outputs.versions }}
-          UPDATES: ${{ needs.collect.outputs.updates }}
-        with:
-          github-token: ${{ secrets.DST_SERVER_ACTIONS_TOKEN }}
-          script: |
-            const fs = require('node:fs/promises');
-
-            const committedVersions = new Set(process.env.COMMITTED_VERSIONS.split(/\s+/));
-            const triggered = [];
-
-            for (const update of process.env.UPDATES.split(/\s+/)) {
-              const [buildTarget, gameVersion] = update.split(':');
-              if (!committedVersions.has(gameVersion)) {
-                continue;
-              }
-
-              await github.rest.actions.createWorkflowDispatch({
-                owner: context.repo.owner,
-                repo: 'dst-server',
-                workflow_id: 'image.yml',
-                ref: 'main',
-                inputs: {
-                  build_target: buildTarget,
-                },
-              });
-              triggered.push(update);
-            }
-
-            await fs.appendFile(
-              process.env.GITHUB_STEP_SUMMARY,
-              `Trigger Image Builds ${triggered.join(' ')}\n`,
-            );
+          GH_TOKEN: ${{ secrets.DST_SERVER_ACTIONS_TOKEN }}
+          TARGET: ${{ needs.detect.outputs.target }}
+        run: |
+          gh workflow run image.yml --repo "${GITHUB_REPOSITORY_OWNER}/dst-server" \
+            --ref main -f build_target="${TARGET}"
+          echo "Triggered image builds for ${TARGET}" >> "${GITHUB_STEP_SUMMARY}"
